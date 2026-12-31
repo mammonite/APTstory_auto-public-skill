@@ -29,7 +29,7 @@
 
 ## 빠른 시작
 
-**준비물:** Python 3.9 이상, 아파트스토리 웹사이트 아이디와 비밀번호, 우리 단지 주소(`https://단지이름.aptstory.com`). 주소를 모르면 관리사무소에 물어보세요. 추가로 설치할 Python 패키지는 없습니다.
+**준비물:** Python 3.9 이상, 아파트스토리 웹사이트 아이디와 비밀번호, 우리 단지 주소(`https://단지코드.aptstory.com`, 모르면 [이렇게 찾습니다](#단지-주소-찾기)). 추가로 설치할 Python 패키지는 없습니다.
 
 ### 1. 스킬 설치
 
@@ -68,6 +68,36 @@ APTSTORY_PASSWORD=내비밀번호
 ```
 
 비밀번호는 이 파일에만 적고 **채팅창에는 붙여넣지 마세요.**
+
+### 단지 주소 찾기
+
+주소의 앞부분은 `gsa`, `cwby`처럼 단지마다 달라서 이름만 보고 짐작하기 어렵습니다. 스킬에 찾는 기능이 있습니다. 에이전트에게는 이렇게 말하세요.
+
+```text
+우리 아파트 단지 주소 찾아줘. 그랑시티자이야.
+```
+
+터미널에서는 이렇게 합니다. 로그인은 필요 없습니다.
+
+```bash
+cd ~/.agents/skills/aptstory-web-reservation   # 설치한 스킬 폴더 (Claude Code만 설치했다면 ~/.claude/skills/...)
+python3 scripts/aptstory_web_cli.py find-site 그랑시티 --format text
+```
+
+도로명 주소와 관리사무소 번호가 함께 나옵니다. **우리 집이 맞는지 확인한 뒤** 그 주소를 저장하세요.
+
+```bash
+python3 scripts/aptstory_web_cli.py find-site grancityxi --save
+```
+
+이름 검색에서 안 나오면 함께 표시되는 검색 링크를 열거나, 다음 방법으로 확인하세요.
+
+- **아파트스토리 앱이나 안내문:** 관리비 고지서, 승강기 게시물, 가입 안내문에 적힌 `…aptstory.com` 주소를 찾습니다.
+- **브라우저 검색:** `단지이름 site:aptstory.com`으로 검색합니다.
+- **[아파트스토리 오픈 안내 게시판](https://www.aptstory.kr/home/m_board.php?ps_db=board1):** 제목에서 단지를 찾으면 글 안에 링크가 있습니다.
+- **관리사무소:** 가장 확실합니다.
+
+찾은 주소는 `find-site 주소`로 확인할 수 있습니다. 안내된 자체 주소(`이름.com`)가 만료됐으면 `이름.aptstory.com`을 대신 확인해 알려줍니다. 일부 단지는 `aptstory.com`이 아닌 자체 주소를 씁니다. 이런 주소는 자동 저장하지 않으니, 관리사무소에 확인한 뒤 `.env`에 직접 적으세요.
 
 ### 3. 확인
 
@@ -189,6 +219,9 @@ python3 scripts/aptstory_web_cli.py create-bookmark --car-no 12가3456 --title "
 python3 scripts/aptstory_web_cli.py update-bookmark 42 --car-no 12가3456 --title "부모님 차"
 python3 scripts/aptstory_web_cli.py delete-bookmark 42
 
+# 단지 주소 찾기 (로그인 불필요)
+python3 scripts/aptstory_web_cli.py find-site 래미안장안2차 --format text
+
 # 단지 주차 설정
 python3 scripts/aptstory_web_cli.py settings
 ```
@@ -212,7 +245,7 @@ Windows에서는 `python3` 대신 `python` 또는 `py`를 쓰세요.
 | 증상 | 해결 |
 |---|---|
 | 에이전트가 스킬을 모른다고 함 | 에이전트를 새로 시작하세요. 그래도 안 되면 폴더 안에 `SKILL.md`가 바로 보이는지 확인하세요. |
-| `APTSTORY_BASE_URL 이 필요합니다` | `~/.config/aptstory/.env` 파일 위치와 내용을 확인하세요. |
+| `APTSTORY_BASE_URL 이 필요합니다` | [단지 주소를 찾아](#단지-주소-찾기) `~/.config/aptstory/.env`에 저장하세요. |
 | `로그인 실패` | 브라우저에서 단지 주소로 접속해 같은 아이디로 로그인되는지 확인하세요. 반복 시도는 계정이 잠길 수 있으니 피하세요. |
 | `차량번호 형식이 이상합니다` | 번호가 맞다면 `--allow-any-car-no`를 붙이세요. |
 | `네트워크 오류` | 등록이나 수정 중이었다면 이미 반영됐을 수 있습니다. 다시 실행하기 전에 목록부터 확인하세요. |

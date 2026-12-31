@@ -379,6 +379,146 @@ class TimeoutTests(unittest.TestCase):
         self.assertIn("목록을 먼저 확인", err.getvalue())
 
 
+SITE_PAGE = """<html><head><title>테스트아파트</title></head><body>
+<input type="text" id="tbID" name="tbID"><script>x="/comExec/procLogin.php"</script>
+<p>서울 나들이 안내</p><div>경기도 안산시 상록구 해양4로 31<br>TEL. 031-000-1234</div></body>"""
+
+
+class FindSiteTests(unittest.TestCase):
+    def find(self, *argv, page=SITE_PAGE, final=None, exc=None):
+        def fake_open(req, timeout):
+            if exc:
+                raise exc
+            resp = mock.MagicMock()
+            resp.__enter__.return_value = resp
+            resp.geturl.return_value = final or req.full_url
+            resp.read.return_value = page.encode("utf-8")
+            return resp
+
+        out = io.StringIO()
+        with mock.patch.object(cli, "load_env_files"), mock.patch.object(
+            cli.request, "urlopen", side_effect=fake_open
+        ), contextlib.redirect_stdout(out):
+            code = cli.main(["find-site", *argv])
+        return code, json.loads(out.getvalue())
+
+    def test_checks_short_name_and_pasted_url(self):
+        for token in ("demo", "demo.aptstory.com", "http://demo.aptstory.com/web/?a=1"):
+            code, data = self.find(token)
+            self.assertEqual(code, 0)
+            site = data["sites"][0]
+            self.assertEqual(site["url"], "https://demo.aptstory.com")
+            self.assertEqual(site["name"], "테스트아파트")
+            self.assertTrue(site["address"].endswith("경기도 안산시 상록구 해양4로 31"))
+            self.assertEqual(site["officePhone"], "031-000-1234")
+
+    def test_unreachable_list_falls_back_to_links(self):
+        code, data = self.find("그랑시티자이", exc=error.URLError("down"))
+        self.assertEqual((code, data["sites"]), (0, []))
+        self.assertIn("listError", data)
+        self.assertIn("aptstory.com", data["searchLinks"]["google"])
+
+    def test_unregistered_name(self):
+        exc = error.URLError(cli.ssl.SSLCertVerificationError("mismatch"))
+        code, data = self.find("nope", exc=exc)
+        self.assertEqual(code, 1)
+        self.assertIn("등록되지 않은", data["sites"][0]["reason"])
+        self.assertIn("searchLinks", data)
+
+    def test_other_site_and_plain_http_are_rejected(self):
+        self.assertEqual(self.find("www", page="<title>hi</title>")[0], 1)
+        self.assertEqual(self.find("demo", final="http://demo.aptstory.com/")[0], 1)
+
+    def test_save_keeps_other_lines(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "c" / ".env"
+            with mock.patch.object(cli, "USER_ENV_FILE", path):
+                self.find("demo", "--save")
+                self.assertIn("APTSTORY_PASSWORD=", path.read_text(encoding="utf-8"))
+                path.write_text(
+                    "# 메모\nAPTSTORY_BASE_URL=https://old.aptstory.com\n"
+                    "APTSTORY_PASSWORD=a=b\n",
+                    encoding="utf-8",
+                )
+                self.find("demo", "--save")
+            text = path.read_text(encoding="utf-8")
+            self.assertIn("APTSTORY_BASE_URL=https://demo.aptstory.com\n", text)
+            self.assertNotIn("old", text)
+            self.assertIn("# 메모\nAPTSTORY_PASSWORD=a=b\n", text)
+
+    def test_save_refuses_other_domains_and_multiple(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / ".env"
+            with mock.patch.object(cli, "USER_ENV_FILE", path):
+                for argv in (["example.co.kr"], ["a1", "b1"], ["evilaptstory.com"]):
+                    with self.assertRaises(SystemExit):
+                        self.find(*argv, "--save")
+            self.assertFalse(path.exists())
+
+
+def board(*titles):
+    return "".join(
+        f'<a href="m_view.php?ps_db=board1&ps_boid={i}&ps_mode="> {title}</a>'
+        for i, title in enumerate(titles, 1)
+    )
+
+
+class BoardSearchTests(unittest.TestCase):
+    POST = ('<script src="https://www.googletagmanager.com/gtag/js"></script>'
+            '<div class="tb_body"><!-- http://old.example.com -->'
+            '<a href="https://www.demo.aptstory.com/">go</a>')
+
+    def run_find(self, tokens, listing):
+        def fake_board(path, timeout):
+            return self.POST if path.startswith("m_view") else listing
+
+        def fake_check(url, timeout):
+            return {"url": url, "found": True, "name": "n", "address": "",
+                    "officePhone": ""}
+
+        with mock.patch.object(cli, "fetch_board", side_effect=fake_board), \
+                mock.patch.object(cli, "check_site", side_effect=fake_check):
+            return cli.find_by_name(tokens, 5)
+
+    def test_matches_ignoring_spaces_and_extracts_link(self):
+        listing = board("[서울] 래미안 장안2차 아파트 아파트앱 &amp; 홈페이지 오픈",
+                        "(서울) 래미안하이리버 아파트홈페이지, 아파트앱 오픈")
+        data = self.run_find(["래미안장안2차"], listing)
+        self.assertEqual(len(data["sites"]), 1)
+        self.assertEqual(data["sites"][0]["url"], "https://www.demo.aptstory.com/")
+        self.assertEqual(data["sites"][0]["listedAs"], "[서울] 래미안 장안2차 아파트")
+
+    def test_checks_at_most_five(self):
+        data = self.run_find(["자이"], board(*[f"자이{i}" for i in range(8)]))
+        self.assertEqual((len(data["sites"]), len(data["notChecked"])), (5, 3))
+
+    def test_no_match(self):
+        self.assertEqual(self.run_find(["없는단지"], board("자이"))["sites"], [])
+
+
+class DeadDomainTests(unittest.TestCase):
+    def check(self, token, alive):
+        def fake_probe(value, timeout):
+            url = cli.site_candidate_url(value)
+            return {"url": url, "found": url in alive}
+
+        with mock.patch.object(cli, "probe_site", side_effect=fake_probe):
+            return cli.check_site(token, 5)
+
+    def test_dead_own_domain_moves_to_aptstory(self):
+        site = self.check("https://www.demo.com/", {"https://demo.aptstory.com"})
+        self.assertEqual(site["url"], "https://demo.aptstory.com")
+        self.assertEqual(site["correctedFrom"], "https://www.demo.com")
+
+    def test_live_own_domain_is_kept(self):
+        site = self.check("demo.com", {"https://demo.com", "https://demo.aptstory.com"})
+        self.assertEqual(site["url"], "https://demo.com")
+
+    def test_both_dead_reports_the_original(self):
+        site = self.check("demo.com", set())
+        self.assertEqual((site["url"], site["found"]), ("https://demo.com", False))
+
+
 class LoginTests(unittest.TestCase):
     def test_login_success_when_logout_marker_present(self):
         client = cli.AptStoryClient(
