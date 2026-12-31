@@ -97,7 +97,7 @@ python3 scripts/aptstory_web_cli.py find-site grancityxi --save
 - **[아파트스토리 오픈 안내 게시판](https://www.aptstory.kr/home/m_board.php?ps_db=board1):** 제목에서 단지를 찾으면 글 안에 링크가 있습니다.
 - **관리사무소:** 가장 확실합니다.
 
-찾은 주소는 `find-site 주소`로 확인할 수 있습니다. 일부 단지는 `aptstory.com`이 아닌 자체 주소를 씁니다. 이런 주소는 자동 저장하지 않으니, 관리사무소에 확인한 뒤 `.env`에 직접 적으세요.
+찾은 주소는 `find-site 주소`로 확인할 수 있습니다. 안내된 자체 주소(`이름.com`)가 만료됐으면 `이름.aptstory.com`을 대신 확인해 알려줍니다. 일부 단지는 `aptstory.com`이 아닌 자체 주소를 씁니다. 이런 주소는 자동 저장하지 않으니, 관리사무소에 확인한 뒤 `.env`에 직접 적으세요.
 
 ### 3. 확인
 

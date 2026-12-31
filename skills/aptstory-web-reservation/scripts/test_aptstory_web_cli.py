@@ -496,6 +496,29 @@ class BoardSearchTests(unittest.TestCase):
         self.assertEqual(self.run_find(["없는단지"], board("자이"))["sites"], [])
 
 
+class DeadDomainTests(unittest.TestCase):
+    def check(self, token, alive):
+        def fake_probe(value, timeout):
+            url = cli.site_candidate_url(value)
+            return {"url": url, "found": url in alive}
+
+        with mock.patch.object(cli, "probe_site", side_effect=fake_probe):
+            return cli.check_site(token, 5)
+
+    def test_dead_own_domain_moves_to_aptstory(self):
+        site = self.check("https://www.demo.com/", {"https://demo.aptstory.com"})
+        self.assertEqual(site["url"], "https://demo.aptstory.com")
+        self.assertEqual(site["correctedFrom"], "https://www.demo.com")
+
+    def test_live_own_domain_is_kept(self):
+        site = self.check("demo.com", {"https://demo.com", "https://demo.aptstory.com"})
+        self.assertEqual(site["url"], "https://demo.com")
+
+    def test_both_dead_reports_the_original(self):
+        site = self.check("demo.com", set())
+        self.assertEqual((site["url"], site["found"]), ("https://demo.com", False))
+
+
 class LoginTests(unittest.TestCase):
     def test_login_success_when_logout_marker_present(self):
         client = cli.AptStoryClient(

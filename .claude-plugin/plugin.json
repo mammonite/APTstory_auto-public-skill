@@ -1,6 +1,6 @@
 {
   "name": "aptstory",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "description": "아파트스토리(AptStory) 방문차량 예약 조회·등록·수정·삭제",
   "author": { "name": "mammonite" },
   "repository": "https://github.com/mammonite/APTstory_auto-public-skill",

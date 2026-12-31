@@ -814,7 +814,7 @@ def parse_site_page(page: str) -> Optional[dict[str, Any]]:
     }
 
 
-def check_site(token: str, timeout: int = DEFAULT_TIMEOUT) -> dict[str, Any]:
+def probe_site(token: str, timeout: int = DEFAULT_TIMEOUT) -> dict[str, Any]:
     url = site_candidate_url(token)
     result: dict[str, Any] = {"url": url, "found": False}
     req = request.Request(url + "/", headers={"User-Agent": USER_AGENT})
@@ -841,6 +841,19 @@ def check_site(token: str, timeout: int = DEFAULT_TIMEOUT) -> dict[str, Any]:
         result["warning"] = (
             "aptstory.com 주소가 아닙니다. 로그인 전에 관리사무소에 확인하세요."
         )
+    return result
+
+
+def check_site(token: str, timeout: int = DEFAULT_TIMEOUT) -> dict[str, Any]:
+    """Check an address; if an own domain is dead, try <label>.aptstory.com."""
+    result = probe_site(token, timeout)
+    url = site_candidate_url(token)
+    if result["found"] or is_aptstory_host(url):
+        return result
+    host = (urlparse(url).hostname or "").removeprefix("www.")
+    fallback = probe_site(host.split(".")[0], timeout)
+    if fallback["found"] and is_aptstory_host(fallback["url"]):
+        return {**fallback, "correctedFrom": url}
     return result
 
 
@@ -1004,6 +1017,8 @@ def format_sites(data: dict[str, Any]) -> str:
         lines.append(f"  단지 주소: {site['url']}")
         lines.append(f"  도로명 주소: {site['address'] or '표시 없음'}")
         lines.append(f"  관리사무소: {site['officePhone'] or '표시 없음'}")
+        if "correctedFrom" in site:
+            lines.append(f"  보정: {site['correctedFrom']} 접속이 안 되어 바꿨습니다")
         if "warning" in site:
             lines.append(f"  주의: {site['warning']}")
     if data.get("notChecked"):
