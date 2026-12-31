@@ -4,7 +4,10 @@
 from __future__ import annotations
 
 import datetime as dt
+import contextlib
 import importlib.util
+import io
+import json
 import sys
 import tempfile
 import unittest
@@ -272,6 +275,108 @@ class DotEnvTests(unittest.TestCase):
                     cli.os.environ["APTSTORY_BASE_URL"],
                     "https://demo.aptstory.com",
                 )
+
+
+class FormatShapeTests(unittest.TestCase):
+    def test_empty_list_says_none(self):
+        self.assertIn("없습니다", cli.format_text("list-visits", {"data": {"list": []}}))
+
+    def test_unknown_shape_is_shown_raw(self):
+        text = cli.format_text("list-visits", {"visits": [{"id": 7}]})
+        self.assertIn('"visits"', text)
+        self.assertNotIn("없습니다", text)
+
+    def test_get_visit_nested_under_data(self):
+        text = cli.format_text(
+            "get-visit", {"data": {"visitId": 7, "carNo": "12가3456"}}
+        )
+        self.assertIn("12가3456", text)
+
+
+class OptionPositionTests(unittest.TestCase):
+    def test_format_works_before_and_after_subcommand(self):
+        for argv in (
+            ["--format", "text", "list-visits"],
+            ["list-visits", "--format", "text"],
+        ):
+            self.assertEqual(cli.parse_args(argv).format, "text")
+
+    def test_format_defaults_to_json(self):
+        with mock.patch.dict(cli.os.environ, {}, clear=True):
+            self.assertEqual(cli.parse_args(["list-visits"]).format, "json")
+
+
+class KoreanTodayTests(unittest.TestCase):
+    def test_today_uses_kst_on_a_utc_machine(self):
+        # 2026-03-09 20:00 UTC is already 2026-03-10 in Korea.
+        now = cli.dt.datetime(2026, 3, 9, 20, 0, tzinfo=cli.dt.timezone.utc)
+        fake = mock.Mock(wraps=cli.dt.datetime)
+        fake.now.side_effect = lambda tz=None: now.astimezone(tz)
+        with mock.patch.object(cli.dt, "datetime", fake):
+            self.assertEqual(cli.resolve_date("오늘"), "2026-03-10")
+
+
+class DryRunTests(unittest.TestCase):
+    def run_main(self, argv):
+        out = io.StringIO()
+        with mock.patch.object(cli, "load_env_files"), mock.patch.object(
+            cli.request.OpenerDirector, "open", side_effect=AssertionError("network used")
+        ), contextlib.redirect_stdout(out):
+            code = cli.main(argv)
+        return code, json.loads(out.getvalue())
+
+    def test_create_shows_payload_without_network_or_credentials(self):
+        code, data = self.run_main(
+            ["create-visit", "--car-no", "12가3456", "--start-date", "2026-03-10",
+             "--end-date", "2026-03-10", "--dry-run"]
+        )
+        self.assertEqual(code, 0)
+        self.assertTrue(data["dryRun"])
+        self.assertEqual(data["body"]["visitStartDate"], "2026-03-10")
+
+    def test_delete_is_not_sent(self):
+        _, data = self.run_main(["--dry-run", "delete-visit", "5"])
+        self.assertEqual((data["method"], data["path"]), ("DELETE", "/parking/visit/5"))
+
+    def test_rejected_for_reads(self):
+        with self.assertRaises(SystemExit):
+            self.run_main(["list-visits", "--dry-run"])
+
+
+class EnvFileTests(unittest.TestCase):
+    def test_missing_explicit_file_is_an_error(self):
+        with self.assertRaises(SystemExit):
+            cli.load_env_files("/nonexistent/aptstory.env")
+
+    def test_falls_back_to_user_config(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "user.env"
+            path.write_text("APTSTORY_USERNAME=from-user-config\n", encoding="utf-8")
+            with mock.patch.object(cli, "USER_ENV_FILE", path), mock.patch.dict(
+                cli.os.environ, {}, clear=False
+            ):
+                cli.os.environ.pop("APTSTORY_USERNAME", None)
+                cli.load_env_files(None)
+                self.assertEqual(
+                    cli.os.environ["APTSTORY_USERNAME"], "from-user-config"
+                )
+
+
+class TimeoutTests(unittest.TestCase):
+    def test_write_timeout_warns_to_check_before_retry(self):
+        err = io.StringIO()
+        env = {
+            "APTSTORY_BASE_URL": "https://demo.aptstory.com",
+            "APTSTORY_USERNAME": "u",
+            "APTSTORY_PASSWORD": "p",
+        }
+        with mock.patch.dict(cli.os.environ, env), mock.patch.object(
+            cli.AptStoryClient, "login"
+        ), mock.patch.object(
+            cli.AptStoryClient, "_api_json", side_effect=TimeoutError("timed out")
+        ), contextlib.redirect_stderr(err):
+            self.assertEqual(cli.main(["delete-visit", "5"]), 1)
+        self.assertIn("목록을 먼저 확인", err.getvalue())
 
 
 class LoginTests(unittest.TestCase):

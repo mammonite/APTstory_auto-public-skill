@@ -21,13 +21,24 @@ from urllib.parse import urlparse
 
 
 DEFAULT_TIMEOUT = 15
-USER_AGENT = "aptstory-web-cli/0.3"
+USER_AGENT = "aptstory-web-cli/0.4"
 DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 RELATIVE_DAY_RE = re.compile(r"^\+(\d+)$")
 # Korean plate patterns commonly seen in AptStory payloads (loose check).
 CAR_NO_RE = re.compile(
     r"^(\d{2,3}[가-힣]\d{4}|\d{2}[가-힣]{1,2}\d{4}|[가-힣]{2}\d{2}[가-힣]\d{4})$"
 )
+# Apartment dates are Korean dates, even when the agent runs on a UTC cloud machine.
+KST = dt.timezone(dt.timedelta(hours=9))
+USER_ENV_FILE = Path("~/.config/aptstory/.env")
+WRITE_COMMANDS = {
+    "create-visit",
+    "update-visit",
+    "delete-visit",
+    "create-bookmark",
+    "update-bookmark",
+    "delete-bookmark",
+}
 DATE_ALIASES = {
     "today": 0,
     "tomorrow": 1,
@@ -201,7 +212,8 @@ class AptStoryClient:
             payload = self._read_json_error(exc)
             raise self._as_api_error(exc.code, payload) from exc
         except error.URLError as exc:
-            raise RuntimeError(f"네트워크 오류: {exc.reason}") from exc
+            hint = "" if method == "GET" else " (재시도 전에 목록을 먼저 확인하세요)"
+            raise RuntimeError(f"네트워크 오류: {exc.reason}{hint}") from exc
 
         if not body.strip():
             return {}
@@ -349,7 +361,7 @@ def resolve_date(
 ) -> str:
     raw = value.strip()
     lowered = raw.lower()
-    base = today or dt.date.today()
+    base = today or dt.datetime.now(KST).date()
 
     if lowered in DATE_ALIASES:
         return (base + dt.timedelta(days=DATE_ALIASES[lowered])).isoformat()
@@ -419,28 +431,30 @@ def print_json(data: Any) -> None:
     print(json.dumps(data, ensure_ascii=False, indent=2))
 
 
-def _as_rows(data: Any) -> list[dict[str, Any]]:
+def _as_rows(data: Any) -> Optional[list[dict[str, Any]]]:
+    """Find the row list in a response. None means the shape was not recognized."""
     if isinstance(data, list):
         return [item for item in data if isinstance(item, dict)]
     if not isinstance(data, dict):
-        return []
+        return None
+    if "visitId" in data or "bookmarkId" in data:
+        return [data]
     for key in ("list", "items", "data", "rows", "result"):
-        value = data.get(key)
-        if isinstance(value, list):
-            return [item for item in value if isinstance(item, dict)]
-        if isinstance(value, dict):
-            nested = _as_rows(value)
-            if nested:
-                return nested
-    return []
+        if key in data:
+            rows = _as_rows(data[key])
+            if rows is not None:
+                return rows
+    return None
 
 
 def format_text(command: str, data: Any) -> str:
     rows = _as_rows(data)
+    if rows is None:
+        # Unknown shape: show the raw response instead of claiming "no reservations".
+        return json.dumps(data, ensure_ascii=False, indent=2)
+
     if command in {"list-visits", "get-visit"}:
-        if command == "get-visit" and isinstance(data, dict) and not rows:
-            rows = [data]
-        if not rows and isinstance(data, dict):
+        if not rows:
             return "등록된 방문차량 예약이 없습니다."
         lines = ["ID        차량번호      시작일        종료일        메모"]
         lines.append("-" * 64)
@@ -455,9 +469,7 @@ def format_text(command: str, data: Any) -> str:
         return "\n".join(lines)
 
     if command in {"list-bookmarks", "create-bookmark", "update-bookmark"}:
-        if command != "list-bookmarks" and isinstance(data, dict) and not rows:
-            rows = [data]
-        if not rows and isinstance(data, dict):
+        if not rows:
             return "등록된 즐겨찾기가 없습니다."
         lines = ["ID        차량번호      제목"]
         lines.append("-" * 40)
@@ -517,8 +529,14 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--env-file",
-        default=".env",
-        help="환경변수 파일 경로 (기본: .env). 이미 설정된 값은 덮어쓰지 않습니다.",
+        default=None,
+        help="환경변수 파일 경로 (기본: ./.env, 그다음 ~/.config/aptstory/.env). "
+        "이미 설정된 값은 덮어쓰지 않습니다.",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="등록/수정/삭제 내용을 보여주기만 하고 서버에는 보내지 않습니다.",
     )
 
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -603,6 +621,18 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         "delete-bookmark", help="즐겨찾기 삭제"
     )
     delete_bookmark_parser.add_argument("bookmark_id", type=int)
+
+    # Accept these after the subcommand too. SUPPRESS keeps a value given before it.
+    for subparser in subparsers.choices.values():
+        subparser.add_argument(
+            "--format", choices=("json", "text"), default=argparse.SUPPRESS
+        )
+        subparser.add_argument(
+            "--allow-any-car-no", action="store_true", default=argparse.SUPPRESS
+        )
+        subparser.add_argument(
+            "--dry-run", action="store_true", default=argparse.SUPPRESS
+        )
 
     return parser.parse_args(argv)
 
@@ -704,16 +734,49 @@ def run_command(client: AptStoryClient, args: argparse.Namespace) -> Any:
     raise SystemExit(f"지원하지 않는 명령: {args.command}")
 
 
+class DryRunClient(AptStoryClient):
+    """Runs the normal validation and payload code but never touches the network."""
+
+    def login(self) -> None:
+        return None
+
+    def _api_json(
+        self,
+        method: str,
+        path: str,
+        query: Optional[dict[str, Any]] = None,
+        json_body: Optional[dict[str, Any]] = None,
+    ) -> dict[str, Any]:
+        return {"dryRun": True, "method": method, "path": path, "body": json_body}
+
+
+def load_env_files(explicit: Optional[str]) -> None:
+    if explicit:
+        path = Path(explicit).expanduser()
+        if not path.is_file():
+            raise SystemExit(f"환경변수 파일을 찾을 수 없습니다: {path}")
+        load_dotenv(path)
+        return
+    load_dotenv(Path(".env"))
+    load_dotenv(USER_ENV_FILE.expanduser())
+
+
 def main(argv: Optional[list[str]] = None) -> int:
     # Pre-parse --env-file so credentials can come from .env before argparse defaults.
     preload = argparse.ArgumentParser(add_help=False)
-    preload.add_argument("--env-file", default=".env")
+    preload.add_argument("--env-file", default=None)
     pre_args, remaining = preload.parse_known_args(argv)
-    load_dotenv(Path(pre_args.env_file))
+    load_env_files(pre_args.env_file)
 
     args = parse_args(remaining)
-    args.env_file = pre_args.env_file
-    client = build_client(args)
+    if args.dry_run:
+        if args.command not in WRITE_COMMANDS:
+            raise SystemExit("--dry-run 은 등록/수정/삭제 명령에만 쓸 수 있습니다.")
+        client: AptStoryClient = DryRunClient(
+            "https://dry-run.invalid", username="", password=""
+        )
+    else:
+        client = build_client(args)
     try:
         client.login()
         result = run_command(client, args)
@@ -726,6 +789,14 @@ def main(argv: Optional[list[str]] = None) -> int:
         return 1
     except RuntimeError as exc:
         print(str(exc), file=sys.stderr)
+        return 1
+    except OSError as exc:  # e.g. a timeout while reading the response
+        print(f"네트워크 오류: {exc}", file=sys.stderr)
+        if args.command in WRITE_COMMANDS:
+            print(
+                "서버에 반영됐을 수도 있습니다. 재시도 전에 목록을 먼저 확인하세요.",
+                file=sys.stderr,
+            )
         return 1
     except KeyboardInterrupt:
         print("중단됨", file=sys.stderr)

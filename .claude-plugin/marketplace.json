@@ -1,0 +1,12 @@
+{
+  "name": "aptstory",
+  "description": "아파트스토리 방문차량 예약 스킬",
+  "owner": { "name": "mammonite" },
+  "plugins": [
+    {
+      "name": "aptstory",
+      "source": "./",
+      "description": "아파트스토리(AptStory) 방문차량 예약 조회·등록·수정·삭제"
+    }
+  ]
+}

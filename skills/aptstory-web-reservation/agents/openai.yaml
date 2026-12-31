@@ -1,0 +1,4 @@
+interface:
+  display_name: "아파트스토리 방문차량 예약"
+  short_description: "방문차량 조회·등록·수정·삭제"
+  default_prompt: "Use $aptstory-web-reservation to show my current visitor parking reservations."

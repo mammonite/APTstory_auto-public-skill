@@ -98,9 +98,10 @@ Observed response fields:
 - login + settings
 - visit list/get/create/update/delete
 - bookmark list/create/update/delete
-- relative dates (`오늘` / `내일` / `모레` / `today` / `tomorrow` / `+N`)
+- relative dates (`오늘` / `내일` / `모레` / `today` / `tomorrow` / `+N`), counted in Korean time
 - `--format text|json` human-readable output
-- optional `.env` loading (`--env-file`)
+- `.env` loading (`--env-file`, `./.env`, `~/.config/aptstory/.env`)
+- `--dry-run` for create/update/delete
 - soft API error detection when HTTP 200 embeds `{ "error": ... }` or `{ "success": false }`
 
 Not yet wrapped in the CLI (still available on the API):
@@ -110,6 +111,12 @@ Not yet wrapped in the CLI (still available on the API):
 ## Safety caveat
 
 The server accepted `POST /parking/visit` with only `carNo` and created a same-day reservation automatically. Do not rely on that behavior in user-facing tooling. Always send explicit `visitStartDate` and `visitEndDate`. The CLI also rejects inverted date ranges (`end-date < start-date`).
+
+`PUT` is sent with the full payload, so fields left out of an update command are sent as empty strings.
+
+## Not verified
+
+The wrapper key around lists and the exact error body have not been recorded from a live response. The text output therefore prints the raw JSON when it does not recognize the shape.
 
 ## Reverse engineering guidance for another AptStory apartment
 
