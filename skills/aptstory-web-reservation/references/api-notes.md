@@ -5,6 +5,14 @@
 - Domain pattern: `https://your-apartment.aptstory.com`
 - Unit-specific resident context was server-derived from the logged-in session and is intentionally omitted from this public skill.
 
+## Finding an apartment site
+
+- `GET https://www.aptstory.kr/home/m_board.php?ps_db=board1&ps_sele=subject&ps_ques=<CP949>` lists opening notices, 10 per page (`ps_page`).
+- `GET .../m_view.php?ps_db=board1&ps_boid=<id>` contains the apartment's link. Older posts link to the apartment's own domain.
+- Pages are CP949. Coverage of the board is unknown.
+- `aptstory.kr/robots.txt` disallows general crawlers. `find-site` reads only what one user search needs (at most 6 list pages and 5 posts). Do not bulk-crawl or bundle a copy of the list.
+- An unregistered `*.aptstory.com` name fails TLS certificate verification.
+
 ## Login flow
 
 1. `GET /`

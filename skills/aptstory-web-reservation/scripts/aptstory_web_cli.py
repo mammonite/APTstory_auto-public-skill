@@ -9,10 +9,13 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import getpass
+import html
 import json
 import os
 import re
+import ssl
 import sys
+import webbrowser
 from http.cookiejar import CookieJar
 from pathlib import Path
 from typing import Any, Optional
@@ -21,7 +24,7 @@ from urllib.parse import urlparse
 
 
 DEFAULT_TIMEOUT = 15
-USER_AGENT = "aptstory-web-cli/0.4"
+USER_AGENT = "aptstory-web-cli/0.5"
 DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 RELATIVE_DAY_RE = re.compile(r"^\+(\d+)$")
 # Korean plate patterns commonly seen in AptStory payloads (loose check).
@@ -542,6 +545,23 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     subparsers = parser.add_subparsers(dest="command", required=True)
     subparsers.add_parser("settings", help="주차 설정 조회")
 
+    find_site_parser = subparsers.add_parser(
+        "find-site", help="우리 단지의 아파트스토리 주소 찾기·확인 (로그인 불필요)"
+    )
+    find_site_parser.add_argument(
+        "query",
+        nargs="+",
+        help="단지 이름(목록 검색) 또는 gsa, gsa.aptstory.com(주소 확인)",
+    )
+    find_site_parser.add_argument(
+        "--open", action="store_true", help="검색 결과를 브라우저로 엽니다."
+    )
+    find_site_parser.add_argument(
+        "--save",
+        action="store_true",
+        help="확인된 주소를 ~/.config/aptstory/.env 에 저장합니다.",
+    )
+
     list_visits_parser = subparsers.add_parser(
         "list-visits", help="방문차량 예약 목록"
     )
@@ -642,10 +662,15 @@ def build_client(args: argparse.Namespace) -> AptStoryClient:
     username = args.username.strip()
     password = args.password
     if not base_url:
-        raise SystemExit("--base-url 또는 APTSTORY_BASE_URL 이 필요합니다.")
+        raise SystemExit(
+            "--base-url 또는 APTSTORY_BASE_URL 이 필요합니다. "
+            "단지 주소를 모르면: find-site 단지이름"
+        )
     if not username:
         raise SystemExit("--username 또는 APTSTORY_USERNAME 이 필요합니다.")
     if not password:
+        if not sys.stdin.isatty():
+            raise SystemExit("APTSTORY_PASSWORD 가 필요합니다.")
         password = getpass.getpass("APTSTORY_PASSWORD: ")
     try:
         return AptStoryClient(
@@ -750,6 +775,252 @@ class DryRunClient(AptStoryClient):
         return {"dryRun": True, "method": method, "path": path, "body": json_body}
 
 
+SITE_TOKEN_RE = re.compile(
+    r"^(?:https?://)?[a-z0-9][a-z0-9-]*(?:\.[a-z0-9-]+)*(?::\d+)?(?:/\S*)?$", re.I
+)
+REGIONS = (
+    "서울|부산|대구|인천|광주|대전|울산|세종|경기|강원|충청|충북|충남|"
+    "전라|전북|전남|경상|경북|경남|제주"
+)
+ADDRESS_TEL_RE = re.compile(
+    rf"((?:{REGIONS})[가-힣]*\s(?:(?!TEL).){{3,80}}?)\s*TEL[.:\s]*([\d-]{{7,}})"
+)
+
+
+def site_candidate_url(token: str) -> str:
+    """'gsa', 'gsa.aptstory.com' or a pasted page URL -> site root over HTTPS."""
+    host = re.sub(r"^https?://", "", token.strip(), flags=re.I).split("/")[0].lower()
+    if "." not in host:
+        host = f"{host}.aptstory.com"
+    return f"https://{host}"
+
+
+def is_aptstory_host(url: str) -> bool:
+    return (urlparse(url).hostname or "").endswith(".aptstory.com")
+
+
+def parse_site_page(page: str) -> Optional[dict[str, Any]]:
+    """Read name/address/phone from a public front page. None if it is not AptStory."""
+    if 'id="tbID"' not in page or "/comExec/procLogin.php" not in page:
+        return None
+    title = re.search(r"<title>([^<]*)", page, re.I)
+    text = re.sub(r"(?s)<(script|style)\b.*?</\1>|<!--.*?-->", " ", page)
+    text = re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", " ", text)))
+    contact = ADDRESS_TEL_RE.search(text)
+    return {
+        "name": html.unescape(title.group(1)).strip() if title else "",
+        "address": contact.group(1).strip() if contact else "",
+        "officePhone": contact.group(2) if contact else "",
+    }
+
+
+def check_site(token: str, timeout: int = DEFAULT_TIMEOUT) -> dict[str, Any]:
+    url = site_candidate_url(token)
+    result: dict[str, Any] = {"url": url, "found": False}
+    req = request.Request(url + "/", headers={"User-Agent": USER_AGENT})
+    try:
+        with request.urlopen(req, timeout=timeout) as resp:
+            final = urlparse(resp.geturl())
+            page = resp.read(2_000_000).decode("utf-8", errors="replace")
+    except error.HTTPError as exc:
+        return {**result, "reason": f"HTTP {exc.code}"}
+    except (OSError, ValueError) as exc:
+        cause = getattr(exc, "reason", exc)
+        if isinstance(cause, ssl.SSLCertVerificationError):
+            # Unregistered names answer with a certificate for another host.
+            return {**result, "reason": "등록되지 않은 주소로 보입니다 (인증서 불일치)"}
+        return {**result, "reason": f"접속 실패: {cause}"}
+
+    if final.scheme != "https":
+        return {**result, "reason": "보안 연결(https)이 아닌 주소입니다"}
+    site = parse_site_page(page)
+    if site is None:
+        return {**result, "reason": "아파트스토리 단지 홈페이지가 아닙니다"}
+    result = {"url": f"https://{final.netloc}", "found": True, **site}
+    if not is_aptstory_host(result["url"]):
+        result["warning"] = (
+            "aptstory.com 주소가 아닙니다. 로그인 전에 관리사무소에 확인하세요."
+        )
+    return result
+
+
+# AptStory's own "site opened" notices: one post per apartment, with its address.
+BOARD_URL = "https://www.aptstory.kr/home"
+BOARD_POST_RE = re.compile(
+    r'<a href="m_view\.php\?ps_db=board1[^"]*?ps_boid=(\d+)[^"]*">([^<]+)'
+)
+BOARD_TITLE_SUFFIX_RE = re.compile(
+    r"\s*(?:아파트\s*홈페이지|아파트\s*앱|아파트앱\s*&).*$"
+)
+NOT_SITE_HOSTS = (
+    "aptstory.kr",
+    "resource.aptstory.com",
+    "kbaptstory.com",
+    "schema.org",
+    "w3.org",
+    "channel.io",
+    "hdesigner.net",
+    "google.com",
+    "apple.com",
+    "naver.com",
+    "kakao.com",
+)
+MAX_CHECKED_SITES = 5
+MAX_BOARD_PAGES = 3
+
+
+def fetch_board(path: str, timeout: int) -> str:
+    req = request.Request(f"{BOARD_URL}/{path}", headers={"User-Agent": USER_AGENT})
+    with request.urlopen(req, timeout=timeout) as resp:
+        return resp.read(2_000_000).decode("cp949", errors="replace")
+
+
+def search_board(tokens: list[str], timeout: int) -> list[tuple[str, str]]:
+    """Return (post id, apartment name) pairs whose title contains every token."""
+    wanted = [token.replace(" ", "").lower() for token in tokens]
+    longest = max(tokens, key=len)[:20]
+    # The board matches substrings literally, so retry shorter if spacing differs.
+    for keyword in dict.fromkeys([longest, longest[:3]]):
+        matches: dict[str, str] = {}
+        for page in range(1, MAX_BOARD_PAGES + 1):
+            query = parse.urlencode(
+                {"ps_db": "board1", "ps_sele": "subject", "ps_ques": keyword,
+                 "ps_page": page},
+                encoding="cp949",
+                errors="replace",
+            )
+            posts = BOARD_POST_RE.findall(fetch_board(f"m_board.php?{query}", timeout))
+            for post_id, title in posts:
+                title = html.unescape(title).strip()
+                compact = title.replace(" ", "").lower()
+                if all(word in compact for word in wanted):
+                    matches[post_id] = BOARD_TITLE_SUFFIX_RE.sub("", title)
+            if len(posts) < 10:
+                break
+        if matches:
+            return list(matches.items())
+    return []
+
+
+def site_link_in_post(page: str) -> Optional[str]:
+    # Only the post body: the page header loads trackers from other hosts.
+    _, marker, page = page.partition('<div class="tb_body">')
+    if not marker:
+        return None
+    page = re.sub(r"(?s)<!--.*?-->", " ", page)
+    for url in re.findall(r'https?://[^"\'<>\s)]+', page):
+        host = (urlparse(url).hostname or "").lower()
+        if "." in host and not any(
+            host == skip or host.endswith("." + skip) for skip in NOT_SITE_HOSTS
+        ):
+            return url
+    return None
+
+
+def find_by_name(tokens: list[str], timeout: int) -> dict[str, Any]:
+    posts = search_board(tokens, timeout)
+    sites: list[dict[str, Any]] = []
+    for post_id, name in posts[:MAX_CHECKED_SITES]:
+        link = site_link_in_post(
+            fetch_board(f"m_view.php?ps_db=board1&ps_boid={post_id}", timeout)
+        )
+        if not link:
+            sites.append(
+                {"url": "", "found": False, "listedAs": name,
+                 "reason": "안내 글에 주소가 없습니다"}
+            )
+            continue
+        sites.append({**check_site(link, timeout), "listedAs": name})
+    return {"sites": sites, "notChecked": [n for _, n in posts[MAX_CHECKED_SITES:]]}
+
+
+def site_search_links(query: str) -> dict[str, str]:
+    words = parse.quote_plus(f"{query} site:aptstory.com")
+    return {
+        "google": f"https://www.google.com/search?q={words}",
+        "naver": f"https://search.naver.com/search.naver?query={words}",
+    }
+
+
+def save_base_url(url: str, path: Path) -> None:
+    """Set APTSTORY_BASE_URL in the env file, leaving every other line alone."""
+    if path.is_file():
+        lines = path.read_text(encoding="utf-8").splitlines()
+    else:
+        lines = ["APTSTORY_USERNAME=", "APTSTORY_PASSWORD="]
+    kept = [ln for ln in lines if ln.split("=", 1)[0].strip() != "APTSTORY_BASE_URL"]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    part = path.with_name(path.name + ".part")
+    part.unlink(missing_ok=True)
+    fd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write("\n".join([f"APTSTORY_BASE_URL={url}", *kept]) + "\n")
+    os.replace(part, path)
+
+
+def find_site(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
+    query = " ".join(args.query).strip()
+    if not query:
+        raise SystemExit("단지 이름이나 주소를 입력하세요.")
+    data: dict[str, Any] = {"query": query, "sites": []}
+    timeout = validate_positive_int(args.timeout, field="timeout", maximum=120)
+    by_address = all(SITE_TOKEN_RE.match(token) for token in args.query)
+    if by_address:
+        data["sites"] = [check_site(token, timeout) for token in args.query]
+    else:
+        try:
+            data.update(find_by_name(args.query, timeout))
+        except OSError as exc:
+            data["listError"] = f"단지 목록을 읽지 못했습니다: {exc}"
+
+    found = [site for site in data["sites"] if site["found"]]
+    if not found:
+        data["searchLinks"] = site_search_links(query)
+        if args.open:
+            webbrowser.open(data["searchLinks"]["google"])
+    if args.save:
+        if len(found) != 1 or len(data["sites"]) != 1 or data.get("notChecked"):
+            raise SystemExit("--save 는 확인된 단지 주소 하나에만 쓸 수 있습니다.")
+        if not is_aptstory_host(found[0]["url"]):
+            raise SystemExit(
+                "aptstory.com 이 아닌 주소는 자동 저장하지 않습니다. "
+                "관리사무소에 확인한 뒤 직접 적어 주세요."
+            )
+        path = USER_ENV_FILE.expanduser()
+        save_base_url(found[0]["url"], path)
+        data["savedTo"] = str(path)
+    # A name with no match still hands over links; a failed address check is an error.
+    return data, 1 if by_address and not found else 0
+
+
+def format_sites(data: dict[str, Any]) -> str:
+    lines = []
+    for site in data["sites"]:
+        if not site["found"]:
+            label = " ".join(filter(None, [site.get("listedAs"), site["url"]]))
+            lines.append(f"[없음] {label}  {site['reason']}")
+            continue
+        lines.append(f"[확인] {site['name']}")
+        lines.append(f"  단지 주소: {site['url']}")
+        lines.append(f"  도로명 주소: {site['address'] or '표시 없음'}")
+        lines.append(f"  관리사무소: {site['officePhone'] or '표시 없음'}")
+        if "warning" in site:
+            lines.append(f"  주의: {site['warning']}")
+    if data.get("notChecked"):
+        lines.append(
+            "더 있습니다. 이름을 더 자세히 입력하세요: " + ", ".join(data["notChecked"])
+        )
+    if "listError" in data:
+        lines.append(data["listError"])
+    if "searchLinks" in data:
+        lines.append(f"'{data['query']}' 검색 링크:")
+        lines.extend(f"  {link}" for link in data["searchLinks"].values())
+        lines.append("결과에서 찾은 주소를 확인하려면: find-site 찾은주소")
+    if "savedTo" in data:
+        lines.append(f"저장했습니다: {data['savedTo']}")
+    return "\n".join(lines)
+
+
 def load_env_files(explicit: Optional[str]) -> None:
     if explicit:
         path = Path(explicit).expanduser()
@@ -769,6 +1040,10 @@ def main(argv: Optional[list[str]] = None) -> int:
     load_env_files(pre_args.env_file)
 
     args = parse_args(remaining)
+    if args.command == "find-site" and not args.dry_run:
+        data, code = find_site(args)
+        print(format_sites(data)) if args.format == "text" else print_json(data)
+        return code
     if args.dry_run:
         if args.command not in WRITE_COMMANDS:
             raise SystemExit("--dry-run 은 등록/수정/삭제 명령에만 쓸 수 있습니다.")
